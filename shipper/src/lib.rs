@@ -316,4 +316,153 @@ mod tests {
         assert_eq!(log_incident.app_metadata.repository.default_branch, "release/v2");
         assert_eq!(log_incident.remediation_instructions.verification_command, "npm run test:e2e");
     }
+
+    #[test]
+    fn test_sentry_event_filtered_for_non_production_environments() {
+        use parsers::SentryParser;
+
+        let composite = Arc::new(CompositeLogParser::new(vec![Box::new(PhpLogParser)]));
+        let dedup = Arc::new(InMemoryDeduplicator::new());
+        let registry = Arc::new(YamlAppRegistry::new().load_from_path("non_existent.yaml"));
+        let dispatcher = Arc::new(WebhookDispatcher::new("".to_string(), None, 5));
+
+        let orchestrator = IncidentOrchestrator::new(
+            composite,
+            dedup,
+            registry,
+            dispatcher,
+            300,
+        );
+
+        for env_name in ["testing", "local", "development", "staging"] {
+            let sentry_json = json!({
+                "event_id": format!("evt_{}", env_name),
+                "platform": "php",
+                "environment": env_name,
+                "tags": { "app_name": "cerdas-backend" },
+                "exception": {
+                    "values": [{
+                        "type": "RuntimeException",
+                        "value": "forced batch interruption",
+                        "stacktrace": {
+                            "frames": [{
+                                "filename": "/tmp/ut_delivery_repair/tests/backend/ResponseSyncSideEffectsTest.php",
+                                "lineno": 228,
+                                "function": "testRollback",
+                                "in_app": true
+                            }]
+                        }
+                    }]
+                }
+            });
+
+            let parsed = SentryParser::parse_store(&sentry_json, "cerdas").unwrap();
+            assert!(!orchestrator.is_environment_allowed(&parsed.environment));
+            assert!(
+                orchestrator.process_sentry_event(parsed).is_none(),
+                "Environment '{}' must be filtered out by default",
+                env_name
+            );
+        }
+
+        // Filtered events must NOT consume deduplication quota when a real production event arrives
+        let prod_json = json!({
+            "event_id": "evt_prod_real",
+            "platform": "php",
+            "environment": "PRODUCTION",
+            "tags": { "app_name": "cerdas-backend" },
+            "exception": {
+                "values": [{
+                    "type": "RuntimeException",
+                    "value": "forced batch interruption",
+                    "stacktrace": {
+                        "frames": [{
+                            "filename": "/tmp/ut_delivery_repair/tests/backend/ResponseSyncSideEffectsTest.php",
+                            "lineno": 228,
+                            "function": "testRollback",
+                            "in_app": true
+                        }]
+                    }
+                }]
+            }
+        });
+
+        let prod_parsed = SentryParser::parse_store(&prod_json, "cerdas").unwrap();
+        assert!(orchestrator.is_environment_allowed(&prod_parsed.environment));
+        let prod_incident = orchestrator.process_sentry_event(prod_parsed);
+        assert!(prod_incident.is_some());
+    }
+
+    #[test]
+    fn test_openobserve_alert_filtered_for_testing_environment() {
+        let composite = Arc::new(CompositeLogParser::new(vec![Box::new(PhpLogParser)]));
+        let dedup = Arc::new(InMemoryDeduplicator::new());
+        let registry = Arc::new(YamlAppRegistry::new().load_from_path("non_existent.yaml"));
+        let dispatcher = Arc::new(WebhookDispatcher::new("".to_string(), None, 5));
+
+        let orchestrator = IncidentOrchestrator::new(
+            composite,
+            dedup,
+            registry,
+            dispatcher,
+            300,
+        );
+
+        let testing_alert = json!({
+            "stream_name": "sentry_events",
+            "alert_name": "php_fatal",
+            "records": [{
+                "app_name": "cerdas-backend",
+                "environment": "testing",
+                "message": "PHP Fatal error: Uncaught RuntimeException in /app/Test.php on line 10"
+            }]
+        });
+
+        assert!(orchestrator.process_alert(&testing_alert).is_none());
+
+        let prod_alert = json!({
+            "stream_name": "sentry_events",
+            "alert_name": "php_fatal",
+            "records": [{
+                "app_name": "cerdas-backend",
+                "environment": "production",
+                "message": "PHP Fatal error: Uncaught RuntimeException in /app/Test.php on line 10"
+            }]
+        });
+
+        assert!(orchestrator.process_alert(&prod_alert).is_some());
+    }
+
+    #[test]
+    fn test_custom_allowed_environments_and_wildcard() {
+        let composite = Arc::new(CompositeLogParser::new(vec![Box::new(PhpLogParser)]));
+        let dedup = Arc::new(InMemoryDeduplicator::new());
+        let registry = Arc::new(YamlAppRegistry::new().load_from_path("non_existent.yaml"));
+        let dispatcher = Arc::new(WebhookDispatcher::new("".to_string(), None, 5));
+
+        let staging_only = IncidentOrchestrator::new(
+            Arc::clone(&composite) as Arc<dyn LogParser>,
+            Arc::clone(&dedup) as Arc<dyn Deduplicator>,
+            Arc::clone(&registry) as Arc<dyn traits::AppRegistry>,
+            Arc::clone(&dispatcher) as Arc<dyn traits::Dispatcher>,
+            300,
+        )
+        .with_allowed_environments(vec!["staging".to_string()]);
+
+        assert!(staging_only.is_environment_allowed("staging"));
+        assert!(!staging_only.is_environment_allowed("production"));
+        assert!(!staging_only.is_environment_allowed("testing"));
+
+        let allow_all = IncidentOrchestrator::new(
+            composite,
+            dedup,
+            registry,
+            dispatcher,
+            300,
+        )
+        .with_allowed_environments(vec!["*".to_string()]);
+
+        assert!(allow_all.is_environment_allowed("testing"));
+        assert!(allow_all.is_environment_allowed("production"));
+    }
 }

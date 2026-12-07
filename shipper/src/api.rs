@@ -88,11 +88,28 @@ async fn sentry_envelope_handler(
         Ok(sentry_event) => {
             let event_id = sentry_event.event_id.clone();
             let app_name = sentry_event.app_name.clone();
+            let environment = sentry_event.environment.clone();
+
+            if !orchestrator.is_environment_allowed(&environment) {
+                info!(
+                    event_id = %event_id,
+                    app_name = %app_name,
+                    environment = %environment,
+                    "Ignoring Sentry envelope from non-allowed environment"
+                );
+                return (
+                    StatusCode::OK,
+                    [("Content-Type", "application/json"), ("Access-Control-Allow-Origin", "*")],
+                    Json(json!({ "id": event_id, "status": "ignored_environment" })),
+                );
+            }
+
             let raw_json = sentry_event.raw_json.clone();
 
             info!(
                 event_id = %event_id,
                 app_name = %app_name,
+                environment = %environment,
                 "Sentry envelope accepted from SDK"
             );
 
@@ -137,11 +154,28 @@ async fn sentry_store_handler(
         Ok(sentry_event) => {
             let event_id = sentry_event.event_id.clone();
             let app_name = sentry_event.app_name.clone();
+            let environment = sentry_event.environment.clone();
+
+            if !orchestrator.is_environment_allowed(&environment) {
+                info!(
+                    event_id = %event_id,
+                    app_name = %app_name,
+                    environment = %environment,
+                    "Ignoring Sentry store payload from non-allowed environment"
+                );
+                return (
+                    StatusCode::OK,
+                    [("Content-Type", "application/json"), ("Access-Control-Allow-Origin", "*")],
+                    Json(json!({ "id": event_id, "status": "ignored_environment" })),
+                );
+            }
+
             let raw_json = sentry_event.raw_json.clone();
 
             info!(
                 event_id = %event_id,
                 app_name = %app_name,
+                environment = %environment,
                 "Sentry store payload accepted"
             );
 

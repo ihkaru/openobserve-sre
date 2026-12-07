@@ -16,6 +16,7 @@ pub struct IncidentOrchestrator {
     registry: Arc<dyn AppRegistry>,
     dispatcher: Arc<dyn Dispatcher>,
     cooldown_seconds: u64,
+    allowed_environments: Vec<String>,
 }
 
 impl IncidentOrchestrator {
@@ -32,7 +33,28 @@ impl IncidentOrchestrator {
             registry,
             dispatcher,
             cooldown_seconds,
+            allowed_environments: vec!["production".to_string(), "prod".to_string()],
         }
+    }
+
+    pub fn with_allowed_environments(mut self, environments: Vec<String>) -> Self {
+        let normalized: Vec<String> = environments
+            .into_iter()
+            .map(|e| e.trim().to_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+
+        if !normalized.is_empty() {
+            self.allowed_environments = normalized;
+        }
+        self
+    }
+
+    pub fn is_environment_allowed(&self, environment: &str) -> bool {
+        let env_normalized = environment.trim();
+        self.allowed_environments
+            .iter()
+            .any(|allowed| allowed == "*" || allowed.eq_ignore_ascii_case(env_normalized))
     }
 
     pub fn deduplicator(&self) -> &Arc<dyn Deduplicator> {
@@ -64,6 +86,23 @@ impl IncidentOrchestrator {
             .or_else(|| raw_alert_data.get("stream_name").and_then(|v| v.as_str()))
             .unwrap_or("unknown-app");
 
+        // Resolve metadata & filter non-allowed environments before deduplication
+        let app_meta = self.registry.get_app(app_name);
+        let environment = first_record
+            .get("environment")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&app_meta.environment)
+            .to_string();
+
+        if !self.is_environment_allowed(&environment) {
+            tracing::info!(
+                app_name = %app_name,
+                environment = %environment,
+                "Ignoring OpenObserve alert from non-allowed environment"
+            );
+            return None;
+        }
+
         // 2. Parse Error via LogParser
         let parsed = self.parser.parse(raw_message);
 
@@ -73,9 +112,6 @@ impl IncidentOrchestrator {
             return None;
         }
         self.deduplicator.record(&signature);
-
-        // 4. Resolve Metadata via AppRegistry
-        let app_meta = self.registry.get_app(app_name);
 
         let now_sec = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -141,11 +177,7 @@ impl IncidentOrchestrator {
             timestamp: Utc::now().to_rfc3339(),
             app_metadata: EnrichedAppMetadata {
                 app_name: app_meta.app_name,
-                environment: first_record
-                    .get("environment")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&app_meta.environment)
-                    .to_string(),
+                environment,
                 platform: first_record
                     .get("platform")
                     .and_then(|v| v.as_str())
@@ -192,6 +224,16 @@ impl IncidentOrchestrator {
 
     /// Process a rich Sentry exception event (captured directly by official Sentry SDKs)
     pub fn process_sentry_event(&self, sentry_event: ParsedSentryEvent) -> Option<IncidentContext> {
+        if !self.is_environment_allowed(&sentry_event.environment) {
+            tracing::info!(
+                event_id = %sentry_event.event_id,
+                app_name = %sentry_event.app_name,
+                environment = %sentry_event.environment,
+                "Ignoring Sentry event from non-allowed environment"
+            );
+            return None;
+        }
+
         // 1. Deduplicate (Circuit Breaker)
         let signature = format!(
             "{}:{}:{}:{}",

@@ -31,10 +31,16 @@ struct DispatchConfig {
 }
 
 #[derive(Debug, Deserialize)]
+struct FilterConfig {
+    allowed_environments: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
 struct AppConfig {
     server: Option<ServerConfig>,
     deduplication: Option<DedupConfig>,
     agent_dispatch: Option<DispatchConfig>,
+    filtering: Option<FilterConfig>,
 }
 
 #[tokio::main]
@@ -53,6 +59,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         server: None,
         deduplication: None,
         agent_dispatch: None,
+        filtering: None,
     };
 
     if let Ok(content) = fs::read_to_string(&config_path) {
@@ -101,13 +108,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .or_else(|| config_data.deduplication.as_ref().and_then(|d| d.cooldown_seconds))
         .unwrap_or(1800);
 
-    let orchestrator = Arc::new(IncidentOrchestrator::new(
-        composite_parser,
-        deduplicator,
-        registry,
-        dispatcher,
-        cooldown_secs,
-    ));
+    let allowed_environments: Vec<String> = env::var("ALLOWED_ENVIRONMENTS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .or_else(|| {
+            config_data
+                .filtering
+                .as_ref()
+                .and_then(|f| f.allowed_environments.clone())
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec!["production".to_string(), "prod".to_string()]);
+
+    info!(allowed_environments = ?allowed_environments, "Configured environment filter");
+
+    let orchestrator = Arc::new(
+        IncidentOrchestrator::new(
+            composite_parser,
+            deduplicator,
+            registry,
+            dispatcher,
+            cooldown_secs,
+        )
+        .with_allowed_environments(allowed_environments),
+    );
 
     // 6. Router and Web Server
     let router = build_router(orchestrator);
